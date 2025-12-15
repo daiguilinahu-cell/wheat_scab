@@ -1,0 +1,133 @@
+import pandas as pd
+import numpy as np
+from datetime import datetime
+from scipy.signal import savgol_filter
+from scipy.interpolate import Akima1DInterpolator
+import matplotlib.pyplot as plt
+import random
+
+df = pd.read_excel("EVI_2021_points_wide.xlsx")
+
+# =====================================================
+# 1. 正确识别日期列 —— Excel 中是字符串格式，不是 datetime 对象
+# =====================================================
+def is_date_string(s):
+    try:
+        pd.to_datetime(s)
+        return True
+    except:
+        return False
+
+date_cols = [c for c in df.columns if is_date_string(c)]
+dates = pd.to_datetime(date_cols)
+
+lat_col = "latitude"
+lon_col = "longitude"
+
+results = []
+sample_idx = random.sample(range(len(df)), 10)
+full_dates = pd.date_range(dates.min(), dates.max(), freq="1D")
+
+no_data_count = 0
+# =====================================================
+# 开始逐行处理
+# =====================================================
+for i, row in df.iterrows():
+
+    site = row["system:index"]
+    lon = row[lon_col]
+    lat = row[lat_col]
+
+    # ---- 原始 EVI ----
+    evi_raw = pd.to_numeric(row[date_cols], errors="coerce").values
+
+    # 1) 替换 0 为缺失值
+    evi = pd.Series(evi_raw).replace(0, np.nan)
+
+    # 2) 如果全是 NaN → 跳过本点
+    if evi.isna().all():
+        print(f"⚠️ 点 {site} 全为空，跳过")
+        no_data_count += 1  # 增加计数器
+        continue
+
+    # =====================================================
+    # 3. 缺失值插值 + 前后填充（无任何弃用方法）
+    # =====================================================
+    evi = evi.interpolate(limit_direction="both").bfill().ffill().values
+
+    # =====================================================
+    # 4. Savitzky–Golay 平滑
+    # =====================================================
+    win = min(11, len(evi) - 1)
+    if win % 2 == 0:
+        win -= 1
+    if win < 5:
+        evi_smooth = evi
+    else:
+        evi_smooth = savgol_filter(evi, window_length=win, polyorder=3)
+
+    # 保证没有 NaN
+    evi_smooth = pd.Series(evi_smooth).interpolate().bfill().ffill().values
+
+    # =====================================================
+    # 5. Akima 插值（失败 → 自动 fallback）
+    # =====================================================
+    try:
+        interp = Akima1DInterpolator(
+            dates.map(pd.Timestamp.toordinal),
+            evi_smooth
+        )
+        full_evi = interp(full_dates.map(pd.Timestamp.toordinal))
+
+        # 插值后再清洗一次
+        full_evi = pd.Series(full_evi).interpolate().bfill().ffill().values
+
+    except Exception as e:
+        print(f"⚠️ 点 {site} Akima 失败，使用线性插值：{e}")
+
+        full_evi = pd.Series(evi_smooth).reindex(
+            full_dates, method=None
+        ).interpolate().bfill().ffill().values
+
+
+    # 检查有效性
+    if not np.any(np.isfinite(full_evi)):
+        print(f"⚠️ 点 {site} 插值后全为空，跳过")
+        continue
+
+    # =====================================================
+    # 6. 识别峰值（抽穗期）
+    # =====================================================
+    peak_idx = np.nanargmax(full_evi)
+    heading_date = full_dates[peak_idx]
+    heading_evi = full_evi[peak_idx]
+
+    results.append([site, lon, lat, heading_date, heading_evi])
+
+    # =====================================================
+    # 7. 绘图（10 个点）
+    # =====================================================
+    if i in sample_idx:
+        plt.figure(figsize=(10, 4))
+        plt.plot(dates, evi_raw, "o", label="Raw EVI")
+        plt.plot(dates, evi_smooth, "-", label="Smoothed EVI")
+        plt.plot(full_dates, full_evi, "--", label="Daily Interpolated")
+        plt.axvline(heading_date, color="red", linestyle="--", label="Heading Peak")
+        plt.title(f"EVI Curve - Site {site}")
+        plt.legend()
+        plt.tight_layout()
+        plt.savefig(f"EVI_curve_site_{site}.png")
+        plt.close()
+
+# 输出统计信息
+print(f"总共有 {no_data_count} 个点插值后全为空。")
+
+# =====================================================
+# 8. 输出结果
+# =====================================================
+result_df = pd.DataFrame(results, columns=[
+    "system:index", "longitude", "latitude", "heading_date", "heading_EVI"
+])
+result_df.to_excel("EVI_heading_dtes.xlsx", index=False)
+
+print("🎉 完成！已生成抽穗期 Excel 和 10 张曲线图。")
